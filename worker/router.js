@@ -193,8 +193,8 @@ async function hashPasscode(passcode, saltB64) {
 function seedState() {
   return {
     leads: [
-      { id: "lead-jax", business: "Jax Roofing", niche: "Roofing", city: "Jacksonville", phone: "(904) 621-6005", owner: "", email: "", stage: "New" },
-      { id: "lead-performance", business: "Performance Roofing", niche: "Roofing", city: "Oviedo", phone: "(407) 210-1503", owner: "", email: "info@performanceroofingusa.com", stage: "New" },
+      { id: "lead-jax", business: "Jax Roofing", niche: "Roofing", city: "Jacksonville", phone: "(904) 621-6005", owner: "", email: "", stage: "New", assignedTo: "romanroyce" },
+      { id: "lead-performance", business: "Performance Roofing", niche: "Roofing", city: "Oviedo", phone: "(407) 210-1503", owner: "", email: "info@performanceroofingusa.com", stage: "New", assignedTo: "romanroyce" },
     ],
     callLogs: [],
     conversations: [],
@@ -287,6 +287,45 @@ function isClockedIn(s, username) {
   return !!tcOpenShift(events, username);
 }
 const CLOCK_GATE_MSG = "You're not clocked in — clock in at the top to work.";
+
+// ---- Lead ownership (2026-11-30, v35) ----
+// Every lead carries assignedTo (a username). The owner (romanroyce)
+// sees and touches every lead. A rep sees and touches ONLY their own
+// leads — never another rep's name, phone, or brief. A lead with NO
+// assignedTo is legacy (pre-v35 data) — visible to everyone until the
+// owner assigns it. Assignment changes ONLY when the owner does it
+// manually in the app (op setAssignedTo below) or when Rome prompts
+// Atlas. There is NO automatic assignment, NO round-robin, NO
+// auto-balancing, and NO reassignment on any event (not on login, not
+// on a missed call, not when a lead is lost/won, not when someone is
+// dark). Nothing in this worker ever writes assignedTo except
+// setAssignedTo and the creation defaults in addLead (the creator)
+// and applyBillmeSync (the owner).
+function canAccessLead(username, lead) {
+  if (!lead) return false;
+  if (username === "romanroyce") return true;
+  if (!lead.assignedTo) return true; // legacy, unassigned
+  return lead.assignedTo === username;
+}
+const OWNERSHIP_MSG = "That lead is assigned to someone else.";
+// What GET /api/state (and every POST /api/state response) serves to a
+// rep: only their own leads, and only the history that belongs to those
+// leads — callLogs, conversations, meetings, followUps and the email
+// log all carry the other reps' lead names, so they are filtered too.
+// The owner gets the full state, untouched.
+function filterStateForUser(s, username) {
+  if (username === "romanroyce") return s;
+  const mine = new Set((s.leads || []).filter((l) => canAccessLead(username, l)).map((l) => l.id));
+  return {
+    ...s,
+    leads: (s.leads || []).filter((l) => mine.has(l.id)),
+    callLogs: (s.callLogs || []).filter((c) => mine.has(c.leadId)),
+    conversations: (s.conversations || []).filter((c) => mine.has(c.leadId)),
+    meetings: (s.meetings || []).filter((m) => mine.has(m.leadId)),
+    followUps: (s.followUps || []).filter((f) => mine.has(f.leadId)),
+    emailLog: (s.emailLog || []).filter((e) => mine.has(e.leadId)),
+  };
+}
 // Derived shifts for a user: [{in, out|null, hours}] in chronological order.
 function tcShifts(events, username) {
   const shifts = [];
@@ -422,6 +461,9 @@ function applyBillmeSync(state, body) {
       email,
       stage: "New",
       source: "billme",
+      // BillMe-created leads start with the owner (v35) — the owner
+      // reassigns them manually in the app. Never auto-distributed.
+      assignedTo: "romanroyce",
     };
     state.leads.push(lead);
     createdLead = true;
@@ -832,6 +874,13 @@ async function handleApi(request, env) {
     // the clock — for anyone, owner included.
     const s0 = await getState(env);
     if (!isClockedIn(s0, username)) return err(CLOCK_GATE_MSG, 403);
+    // Ownership (v35): a dial reservation for a lead the rep does not
+    // own is refused. Test calls send no leadId and skip this check.
+    const dialBody = await request.json().catch(() => ({}));
+    if (dialBody && dialBody.leadId) {
+      const dialLead = (s0.leads || []).find((x) => x.id === dialBody.leadId);
+      if (dialLead && !canAccessLead(username, dialLead)) return err(OWNERSHIP_MSG, 403);
+    }
     const limits = await getCapsLimits(env);
     const date = etDateStr();
     const team = await getCapsCounters(env, date);
@@ -976,6 +1025,8 @@ async function handleApi(request, env) {
     const s = await getState(env);
     const lead = (s.leads || []).find((x) => x.id === leadId);
     if (!lead) return err("Lead not found.", 400);
+    // Ownership (v35): a rep can text only their own leads.
+    if (!canAccessLead(username, lead)) return err(OWNERSHIP_MSG, 403);
     // Clock-in gate (2026-11-23, v31): no SMS while off the clock.
     if (!isClockedIn(s, username)) return err(CLOCK_GATE_MSG, 403);
     if (!text || text.length > 2000) return err("Enter a message of 2000 characters or fewer.", 400);
@@ -1046,7 +1097,7 @@ async function handleApi(request, env) {
     // Twilio before serving state. Bounded + best-effort — a lookup
     // failure never breaks this response.
     if (await refreshSmsStatuses(env, s)) await saveState(env, s);
-    return json(s);
+    return json(filterStateForUser(s, username));
   }
   if (path === "/api/state" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
@@ -1083,7 +1134,21 @@ async function handleApi(request, env) {
         email: String(body.email || "").slice(0, 120),
         city: String(body.city || "").slice(0, 80),
         stage: "New",
+        // A new lead belongs to whoever added it (v35 — a creation
+        // default, not an assignment change). The owner reassigns it
+        // manually from the Leads tab or the lead profile.
+        assignedTo: username,
       });
+    } else if (op === "setAssignedTo") {
+      // Owner-only (v35): the ONLY way a lead's assignee changes in
+      // the app. Staff get a 403; nothing else in this worker ever
+      // writes assignedTo.
+      if (username !== "romanroyce") return err("Only the owner can assign leads.", 403);
+      const l = s.leads.find((x) => x.id === body.leadId);
+      if (!l) return err("Lead not found.", 400);
+      const who = String(body.assignedTo || "");
+      if (!ALLOWED_USERS.includes(who)) return err("Assignee must be a team member.", 400);
+      l.assignedTo = who;
     } else if (op === "deleteLead") {
       // Delete safeguard (2026-11-21): deleting a lead must be confirmed
       // AND must never delete history. Rome deleted Jax + Performance
@@ -1097,15 +1162,24 @@ async function handleApi(request, env) {
       // business name stored on the entry itself (see logDisposition /
       // addMessage below).
       if (body.confirmed !== true) return err("Delete not confirmed — send confirmed:true to delete a lead.", 400);
+      // Ownership (v35): a rep can delete only their own leads.
+      const dl = s.leads.find((l) => l.id === body.leadId);
+      if (dl && !canAccessLead(username, dl)) return err(OWNERSHIP_MSG, 403);
       s.leads = s.leads.filter((l) => l.id !== body.leadId);
     } else if (op === "setStage") {
       const l = s.leads.find((x) => x.id === body.leadId);
+      // Ownership (v35): a rep can move only their own leads.
+      if (l && !canAccessLead(username, l)) return err(OWNERSHIP_MSG, 403);
       if (l && ["New", "In conversation", "Proposal", "Won", "Lost"].includes(body.stage)) l.stage = body.stage;
     } else if (op === "logDisposition") {
+      // Ownership (v35): a rep can log a call only on their own leads.
+      // The end-of-call log is never clock-gated, but it IS ownership-
+      // gated — logging on someone else's lead is refused.
+      const l0 = s.leads.find((x) => x.id === body.leadId);
+      if (l0 && !canAccessLead(username, l0)) return err(OWNERSHIP_MSG, 403);
       // The business name is stored on the entry itself (delete safeguard,
       // 2026-11-21): if the lead is later deleted, its history stays
       // readable in the Call Log / Analytics instead of going blank.
-      const l0 = s.leads.find((x) => x.id === body.leadId);
       s.callLogs.push({ id: "call-" + crypto.randomUUID().slice(0, 8), leadId: body.leadId, leadName: l0 ? l0.business : "", outcome: String(body.outcome || ""), date, time, by: username });
       if (body.stat) s.sessionStats[body.stat] = (s.sessionStats[body.stat] || 0) + 1;
       if (body.stat && body.stat !== "dials") s.sessionStats.dials = (s.sessionStats.dials || 0) + 1;
@@ -1114,6 +1188,8 @@ async function handleApi(request, env) {
       // the clock — for anyone, owner included.
       if (!isClockedIn(s, username)) return err(CLOCK_GATE_MSG, 403);
       const l = s.leads.find((x) => x.id === body.leadId);
+      // Ownership (v35): a rep can book a meeting only on their own leads.
+      if (l && !canAccessLead(username, l)) return err(OWNERSHIP_MSG, 403);
       s.meetings.push({
         id: "mtg-" + crypto.randomUUID().slice(0, 8),
         leadId: body.leadId, leadName: l ? l.business : "",
@@ -1179,6 +1255,8 @@ async function handleApi(request, env) {
       // so a deleted lead's thread stays readable; backfilled for older
       // conversations that were created before this field existed.
       const lMsg = s.leads.find((x) => x.id === body.leadId);
+      // Ownership (v35): a rep can message only their own leads.
+      if (lMsg && !canAccessLead(username, lMsg)) return err(OWNERSHIP_MSG, 403);
       let conv = s.conversations.find((c) => c.leadId === body.leadId);
       if (!conv) { conv = { leadId: body.leadId, leadName: lMsg ? lMsg.business : "", messages: [] }; s.conversations.push(conv); }
       if (!conv.leadName && lMsg) conv.leadName = lMsg.business;
@@ -1294,6 +1372,8 @@ async function handleApi(request, env) {
       // (a) Validate lead + fields before touching caps or Resend.
       const lead = (s.leads || []).find((x) => x.id === body.leadId);
       if (!lead) return err("Lead not found.", 400);
+      // Ownership (v35): a rep can email only their own leads.
+      if (!canAccessLead(username, lead)) return err(OWNERSHIP_MSG, 403);
       const to = String(body.to || "").trim();
       if (!/^\S+@\S+\.\S+$/.test(to)) return err("Enter a valid email address.", 400);
       const emailSubject = String(body.subject || "");
@@ -1367,7 +1447,9 @@ async function handleApi(request, env) {
       return err("Unknown operation.");
     }
     await saveState(env, s);
-    return json(s);
+    // A rep's mutate response carries only their own leads + history
+    // (v35) — the full state is saved above, the filtered copy is served.
+    return json(filterStateForUser(s, username));
   }
   return err("Not found.", 404);
 }

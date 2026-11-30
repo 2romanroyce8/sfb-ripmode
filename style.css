@@ -914,6 +914,17 @@ body.sfb-hq .wf-support .wf-port--out { right: auto; }
   .monthly-place { padding: 12px 5px; font-size: 12px; }
 }
 
+/* ── Lead ownership + calmer UI (v35, 2026-11-30) ───────────────────────
+   Presentation only: tidier sidebar, simpler cards/tables, less visual
+   noise. No tab renamed, no feature removed, no information hidden. */
+.nav-link{padding:8px 10px}
+.card{box-shadow:none}
+.table-wrap th,.table-wrap td{padding:10px 12px}
+.page-heading{margin-bottom:12px}
+.owner-filter{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.owner-filter select{max-width:220px}
+.assign-note{color:var(--muted);font-size:12px;margin:6px 0 0}
+
 /* ── RIP MODE section (see ripmode.css) ── */
 /* ── RIP MODE — dialer components on the template's tokens ──────────────
    The template above supplies the shell, buttons, cards, inputs, tables,

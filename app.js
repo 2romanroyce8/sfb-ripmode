@@ -245,6 +245,42 @@ const DISPLAY_NAMES = {romanroyce: "Roman Royce", loganwells: "Logan Wells", bra
 const INITIALS = {romanroyce: "RR", loganwells: "LW", braylengarrett: "BG"};
 function roleFor(u) { return u === "romanroyce" ? "owner" : "staff"; }
 
+/* ---------- Lead ownership (2026-11-30, v35) ----------
+   Every lead carries assignedTo (a username). The owner sees all
+   leads; a rep sees ONLY their own — in the Leads tab, the Pipeline,
+   RIP MODE, and every search/picker. A lead with no assignedTo is
+   legacy (pre-v35 data) — visible to everyone until the owner
+   assigns it. Assignment changes ONLY when the owner does it manually
+   in the app (the owner-only control in the lead profile / Leads tab)
+   or when Rome prompts Atlas. No auto-assignment, no round-robin, no
+   auto-balancing, no reassignment on any event. The server enforces
+   the same rule (a staff request touching another rep's lead gets a
+   403); this front-end filtering only decides what is shown. */
+let leadFilter = "all"; // owner filter: "all" | username (owner only)
+function isOwner() { return roleFor(me) === "owner"; }
+function canSeeLead(l) {
+  if (!l) return false;
+  if (isOwner()) return true;
+  if (!l.assignedTo) return true; // legacy, unassigned
+  return l.assignedTo === me;
+}
+function visibleLeads() {
+  const all = (state.leads || []).filter(canSeeLead);
+  if (!isOwner() || leadFilter === "all") return all;
+  // Unassigned legacy leads sit in the owner's bucket.
+  return all.filter((l) => (l.assignedTo || "romanroyce") === leadFilter);
+}
+function assignedName(l) {
+  if (!l.assignedTo) return "Unassigned";
+  return DISPLAY_NAMES[l.assignedTo] || l.assignedTo;
+}
+function leadFilterHtml() {
+  if (!isOwner()) return "";
+  const opts = [["all", "All leads"], ["romanroyce", "Roman"], ["loganwells", "Logan"], ["braylengarrett", "Braylen"]]
+    .map(([v, label]) => `<option value="${v}" ${leadFilter === v ? "selected" : ""}>${label}</option>`).join("");
+  return `<div class="owner-filter"><label for="owner-lead-filter">Showing</label><select class="select" id="owner-lead-filter">${opts}</select><span class="assign-note">Assigned by the owner only.</span></div>`;
+}
+
 function showDashboard() {
   $("#login-screen").classList.add("hidden");
   $("#dashboard").classList.remove("hidden");
@@ -439,7 +475,7 @@ function convFor(leadId) { return (state.conversations || []).find((c) => c.lead
 // security boundary.
 function leadCalled(lead) { return (state.callLogs || []).some((c) => c.leadId === lead.id); }
 function skipLocked() {
-  const lead = (state.leads || [])[ripIndex];
+  const lead = visibleLeads()[ripIndex];
   return !!lead && roleFor(me) !== "owner" && !leadCalled(lead);
 }
 /* ---------- In-app texting (2026-11-21) ----------
@@ -561,7 +597,7 @@ function callStatusLine() {
     if (lastCallNote) return lastCallNote;
     return "";
   }
-  const lead = (state && state.leads) ? state.leads[ripIndex] : null;
+  const lead = visibleLeads()[ripIndex] || null;
   if (callState === "dialing") return "Dialing " + (lead ? lead.phone : "") + "…";
   if (callState === "ringing") return "Ringing " + (lead ? lead.business : "") + " — waiting for an answer…";
   if (callState === "connected") return "Connected — " + fmtElapsed(callElapsed()) + ". Mute, keypad, script and DROP VM all work on this call.";
@@ -745,7 +781,10 @@ async function startTwilioCallTo(to, opts) {
   // (retried=true) reuses the reservation instead of counting twice.
   if (!retried) {
     try {
-      await api("/caps/dial", "POST", {});
+      // Ownership (v35): a lead call reserves the dial against that
+      // lead, so the server can refuse another rep's lead. Test calls
+      // send no leadId.
+      await api("/caps/dial", "POST", lead ? {leadId: lead.id} : {});
       await loadCaps();
     } catch (e) {
       isTestCall = false;
@@ -863,7 +902,7 @@ async function endCall(how) {
     syncCallUI();
     return;
   }
-  const lead = (state && state.leads) ? state.leads[ripIndex] : null;
+  const lead = visibleLeads()[ripIndex] || null;
   if (!lead || callLogged) return;
   callLogged = true;
   lastCallNote = "Call ended — " + (CALL_LABELS[m.outcome] || m.outcome) + (wasCutoff ? " " + capsCutoffNote() : "") + (errMsg ? " — " + errMsg : "") + ". Logged to the Call Log.";
@@ -1082,7 +1121,7 @@ function sbShowResults() {
   sidebarSearch.setAttribute("aria-expanded", "true");
 }
 function sbPickLead(id) {
-  const idx = (state && state.leads ? state.leads : []).findIndex((l) => l.id === id);
+  const idx = visibleLeads().findIndex((l) => l.id === id);
   if (idx < 0) return;
   // No-skip (2026-11-23, v31): jumping back — or to the same lead — is
   // always allowed. Jumping forward is allowed only if every lead from
@@ -1090,7 +1129,7 @@ function sbPickLead(id) {
   // The owner is exempt (roleFor check inside skipLocked's spirit — the
   // owner can move freely, including past a lead with no phone number).
   if (roleFor(me) !== "owner" && idx > ripIndex) {
-    const leads = state.leads || [];
+    const leads = visibleLeads();
     const blocked = leads.slice(ripIndex, idx).some((l) => !leadCalled(l));
     if (blocked) { showToast("Call the leads in order — you can't skip ahead to lead #" + (idx + 1) + "."); return; }
   }
@@ -1217,7 +1256,7 @@ function render() {
   const main = $("#main");
   const meta = TAB_META[currentTab] || TAB_META.dashboard;
   const sub = currentTab === "leads"
-    ? `${(state.leads || []).length} leads. New leads start in the Pipeline at "New".`
+    ? `${visibleLeads().length} leads${isOwner() ? "" : " assigned to you"}. New leads start in the Pipeline at "New".`
     : currentTab === "dashboard" && dbSample
     ? "" // v27: in sample mode the heading is just "Dashboard" (as in the reference); the SAMPLE banner below says what is sample.
     : meta[1];
@@ -1254,7 +1293,11 @@ function render() {
 
 /* ---------- RIP MODE ---------- */
 function renderRip() {
-  const leads = state.leads || [];
+  const leads = visibleLeads();
+  // The queue is the rep's own list (v35) — if a filter change or a
+  // reassignment shrank it, clamp back inside it instead of showing
+  // a blank dialer.
+  if (ripIndex >= leads.length) ripIndex = Math.max(0, leads.length - 1);
   const lead = leads[ripIndex] || null;
   if (!lead) return `<div class="notice">No leads yet. Add one in the Leads tab.</div>`;
   const isOwner = roleFor(me) === "owner"; // Test call box: owner only — not rendered at all for staff (not hidden with CSS, not in the DOM)
@@ -1360,6 +1403,7 @@ function renderRip() {
   return `
   <div class="grid2 rip-grid">
     <div class="rip-lead-col">
+    ${leadFilterHtml()}
     <div class="card rip-compact">
       <div class="lead-line">
         <span class="badge">#${ripIndex + 1} / ${leads.length}</span>
@@ -1367,6 +1411,7 @@ function renderRip() {
         <div>${esc(lead.niche || "Roofing")}</div>
         <div>Owner: ${esc(lead.owner || "no name on file")}</div>
         <div>Phone: ${esc(lead.phone)}</div>
+        <div>Assigned to: ${esc(assignedName(lead))}</div>
         ${lead.email ? `<div>Email: ${esc(lead.email)}</div>` : `<div>Email: none on file</div>`}
         ${lead.website || socialsHtml(lead) || tagsHtml(lead, 6) ? `
         <div class="rip-online">
@@ -1375,6 +1420,7 @@ function renderRip() {
           ${tagsHtml(lead, 6) ? `<div class="chip-row" style="margin-top:6px">${tagsHtml(lead, 6)}</div>` : ""}
         </div>` : ""}
       </div>
+      <p class="assign-note">Assigned by the owner only.</p>
       ${calls.length ? `
       <div class="section-title">Last Call</div>
       <div class="lead-line">${esc(last.date)} at ${esc(last.time)} — ${esc(last.outcome)}<br>
@@ -1433,7 +1479,7 @@ function renderRip() {
 // belongs to one lead, so it closes on a lead change. Dialing and hang-up
 // alone never advance — only a logged outcome or a booked meeting does.
 function advanceToNextLead() {
-  const leads = state.leads || [];
+  const leads = visibleLeads();
   if (ripIndex >= leads.length - 1) return false;
   ripIndex++;
   smsComposerOpen = false; smsDraft = ""; smsComposerError = "";
@@ -1441,7 +1487,11 @@ function advanceToNextLead() {
 }
 
 function bindRip() {
-  const leads = state.leads || [];
+  const leads = visibleLeads();
+  // Owner filter (v35): switching whose leads the dialer shows resets
+  // to the top of that queue.
+  const ownerFilter = $("#owner-lead-filter");
+  if (ownerFilter) ownerFilter.onchange = () => { leadFilter = ownerFilter.value; ripIndex = 0; render(); };
   const lead = leads[ripIndex];
   if (!lead) return;
   const prev = $("#prev-lead"), next = $("#next-lead");
@@ -1748,10 +1798,16 @@ function leadProfileHtml(l) {
   const tags = tagsHtml(l);
   const facts = factsHtml(l);
   const brief = briefHtml(l);
+  // Assignment (v35): the owner changes it here; staff only see who
+  // has the lead. "Assigned by the owner only" — no auto-assignment.
+  const assignBlock = isOwner()
+    ? `<div style="margin-top:10px"><div class="brief-label">Assigned to</div><select class="select" id="lead-assign" style="width:100%">${["romanroyce", "loganwells", "braylengarrett"].map((u) => `<option value="${u}" ${l.assignedTo === u ? "selected" : ""}>${esc(DISPLAY_NAMES[u])}</option>`).join("")}${!l.assignedTo ? `<option value="" selected>Unassigned</option>` : ""}</select><p class="assign-note">Assigned by the owner only.</p></div>`
+    : `<div style="margin-top:10px"><div class="brief-label">Assigned to</div><div>${esc(assignedName(l))}</div><p class="assign-note">Assigned by the owner only.</p></div>`;
   return `
     <div class="section-title" style="margin-top:0">${esc(l.business)}</div>
     <div class="meta">${esc(l.niche || "")} · ${esc(l.phone)}${l.city ? " · " + esc(l.city) : ""}</div>
     ${l.owner ? `<div class="meta">Owner: ${esc(l.owner)}</div>` : ""}
+    ${assignBlock}
     ${l.website ? `<div style="margin-top:10px"><div class="brief-label">Website</div>${websiteHtml(l)}</div>` : ""}
     ${tags ? `<div style="margin-top:10px"><div class="brief-label">Tags</div><div class="chip-row">${tags}</div></div>` : ""}
     ${soc ? `<div style="margin-top:10px"><div class="brief-label">Socials</div><div class="chip-row">${soc}</div></div>` : ""}
@@ -1761,6 +1817,8 @@ function leadProfileHtml(l) {
 /* Lead detail modal — same overlay pattern as the delete confirm (appended
    to document.body so a re-render can never wipe it mid-read). */
 function openLeadProfile(lead) {
+  // Ownership (v35): a rep can never open another rep's profile.
+  if (!canSeeLead(lead)) return;
   closeLeadProfile();
   const overlay = document.createElement("div");
   overlay.className = "confirm-overlay";
@@ -1772,6 +1830,18 @@ function openLeadProfile(lead) {
   overlay.querySelector("#lead-profile-close").onclick = () => closeLeadProfile();
   document.body.appendChild(overlay);
   document.addEventListener("keydown", leadProfileEscape);
+  // Owner-only assign control (v35): changing it saves at once and
+  // re-opens the profile with the new assignee.
+  const assignSel = document.getElementById("lead-assign");
+  if (assignSel) assignSel.onchange = async () => {
+    if (!assignSel.value) return;
+    try {
+      await mutate("setAssignedTo", {leadId: lead.id, assignedTo: assignSel.value});
+      closeLeadProfile();
+      const updated = leadById(lead.id);
+      if (updated) openLeadProfile(updated);
+    } catch (e) { showToast(e.message || "Could not change the assignee — try again."); }
+  };
 }
 function leadProfileEscape(e) { if (e.key === "Escape") closeLeadProfile(); }
 function closeLeadProfile() {
@@ -1781,8 +1851,9 @@ function closeLeadProfile() {
 }
 
 function renderLeads() {
-  const leads = state.leads || [];
+  const leads = visibleLeads();
   return `
+  ${leadFilterHtml()}
   <div class="card" style="margin-bottom:16px">
     <div class="grid2">
       <div class="field"><label>Business name</label><input class="input" id="nl-business" type="text" placeholder="Acme Roofing"></div>
@@ -1797,17 +1868,29 @@ function renderLeads() {
     <label class="btn" style="display:inline-grid">Import CSV <input id="csv-input" type="file" accept=".csv" style="display:none"></label>
   </div>
   <div class="card"><div class="table-wrap"><table>
-    <thead><tr><th>#</th><th>Business</th><th>Niche</th><th>Phone</th><th>Owner</th><th>Email</th><th>Website</th><th>Stage</th><th></th></tr></thead>
+    <thead><tr><th>#</th><th>Business</th><th>Niche</th><th>Phone</th><th>Owner</th><th>Email</th><th>Website</th><th>Stage</th><th>Assigned to</th><th></th></tr></thead>
     <tbody>${leads.map((l, i) => `<tr>
       <td>${i + 1}</td><td><b><a href="#" data-profile="${l.id}">${esc(l.business)}</a></b></td><td>${esc(l.niche || "")}</td>
       <td>${esc(l.phone)}</td><td>${esc(l.owner || "no name on file")}</td><td>${esc(l.email || "—")}</td><td>${websiteHtml(l)}</td>
       <td>${esc(l.stage || "New")}</td>
+      <td>${isOwner()
+        ? `<select class="select" data-assign="${l.id}" aria-label="Assign ${esc(l.business)}">${["romanroyce", "loganwells", "braylengarrett"].map((u) => `<option value="${u}" ${l.assignedTo === u ? "selected" : ""}>${esc(DISPLAY_NAMES[u])}</option>`).join("")}${!l.assignedTo ? `<option value="" selected>Unassigned</option>` : ""}</select>`
+        : esc(assignedName(l))}</td>
       <td><button class="btn" data-convert="${l.id}">Convert to client</button>
       <button class="btn btn-danger" data-del="${l.id}">Delete</button></td>
     </tr>`).join("")}</tbody>
-  </table></div></div>`;
+  </table></div><p class="assign-note">Assigned by the owner only.</p></div>`;
 }
 function bindLeads() {
+  // Owner filter (v35) + owner-only assign controls (v35): staff see
+  // no assign select at all — the column is plain text for them.
+  const ownerFilter = $("#owner-lead-filter");
+  if (ownerFilter) ownerFilter.onchange = () => { leadFilter = ownerFilter.value; ripIndex = 0; render(); };
+  document.querySelectorAll("[data-assign]").forEach((s) => s.onchange = async () => {
+    if (!s.value) return;
+    try { await mutate("setAssignedTo", {leadId: s.dataset.assign, assignedTo: s.value}); }
+    catch (e) { showToast(e.message || "Could not change the assignee — try again."); }
+  });
   const add = $("#add-lead-btn");
   if (add) add.onclick = async () => {
     const business = $("#nl-business").value.trim();
@@ -1890,8 +1973,9 @@ function closeDeleteConfirm() {
 /* ---------- PIPELINE ---------- */
 const STAGES = ["New", "In conversation", "Proposal", "Won", "Lost"];
 function renderPipeline() {
-  const leads = state.leads || [];
+  const leads = visibleLeads();
   return `
+  ${leadFilterHtml()}
   <div class="pipeline">${STAGES.map((st) => `
     <div class="stage-col"><div class="stage-head">${esc(st)} (${leads.filter((l) => (l.stage || "New") === st).length})</div>
     ${leads.filter((l) => (l.stage || "New") === st).map((l) => `
@@ -1909,6 +1993,10 @@ function renderPipeline() {
     </div>`).join("")}</div>`;
 }
 function bindPipeline() {
+  // Owner filter (v35): the Pipeline shows the same filtered list as
+  // the Leads tab and RIP MODE.
+  const ownerFilter = $("#owner-lead-filter");
+  if (ownerFilter) ownerFilter.onchange = () => { leadFilter = ownerFilter.value; ripIndex = 0; render(); };
   document.querySelectorAll("[data-move]").forEach((b) => b.onclick = async () => {
     const [id, dir] = b.dataset.move.split("|");
     const l = leadById(id); if (!l) return;
@@ -1964,7 +2052,10 @@ function _leadMatches(l, q) {
   return !q || _leadSearchText(l).includes(q);
 }
 function leadPickerItems(leads, q, selectedId) {
-  const hits = (leads || []).filter((l) => _leadMatches(l, q));
+  // Ownership (v35): a picker never offers a lead the signed-in rep
+  // cannot see — this one filter covers the sidebar search, the
+  // Calendar "Book for lead" picker, and the Email compose picker.
+  const hits = (leads || []).filter((l) => canSeeLead(l) && _leadMatches(l, q));
   if (!hits.length) return `<div class="lead-picker-empty">No leads match</div>`;
   return hits.map((l) => `<button type="button" class="lead-picker-item" role="option" data-pick-lead="${l.id}" aria-selected="${l.id === selectedId}"><span><b>${esc(l.business)}</b>${l.city ? " · " + esc(l.city) : ""}</span><span class="lp-meta">${esc(l.phone || "")}${l.id === selectedId ? " ✓" : ""}</span></button>`).join("");
 }
@@ -1973,7 +2064,7 @@ function bindLeadPicker(cfg) {
   if (!input || !list) return;
   let hl = -1;
   const show = () => {
-    list.innerHTML = leadPickerItems(state.leads, cfg.getQuery(), cfg.getSelectedId());
+    list.innerHTML = leadPickerItems(visibleLeads(), cfg.getQuery(), cfg.getSelectedId());
     list.querySelectorAll(".lead-picker-item").forEach((el) => { el.onclick = () => pick(el.dataset.pickLead); });
     list.classList.remove("hidden"); input.setAttribute("aria-expanded", "true");
   };
@@ -1985,7 +2076,7 @@ function bindLeadPicker(cfg) {
     items.forEach((el, j) => el.classList.toggle("hl", j === hl));
   };
   const pick = (id) => {
-    const lead = (state.leads || []).find((l) => l.id === id);
+    const lead = visibleLeads().find((l) => l.id === id);
     if (!lead) return;
     cfg.setSelectedId(id); cfg.setQuery(lead.business);
     input.value = lead.business; hide();
@@ -1998,7 +2089,7 @@ function bindLeadPicker(cfg) {
     if (e.key === "ArrowDown") { e.preventDefault(); show(); setHl(hl + 1); }
     else if (e.key === "ArrowUp") { e.preventDefault(); show(); setHl(hl - 1); }
     else if (e.key === "Enter") { e.preventDefault(); const items = visibleItems(); const el = items[hl >= 0 ? hl : 0]; if (el) pick(el.dataset.pickLead); }
-    else if (e.key === "Escape") { e.preventDefault(); hide(); const sel = (state.leads || []).find((l) => l.id === cfg.getSelectedId()) || (state.leads || [])[0] || null; input.value = sel ? sel.business : ""; cfg.setQuery(input.value); if (clear) clear.style.display = input.value ? "block" : "none"; }
+    else if (e.key === "Escape") { e.preventDefault(); hide(); const sel = visibleLeads().find((l) => l.id === cfg.getSelectedId()) || visibleLeads()[0] || null; input.value = sel ? sel.business : ""; cfg.setQuery(input.value); if (clear) clear.style.display = input.value ? "block" : "none"; }
   });
   if (clear) clear.addEventListener("click", () => { input.value = ""; cfg.setQuery(""); cfg.setSelectedId(null); if (cfg.onPick) cfg.onPick(null); hl = -1; show(); input.focus(); });
   if (!_pickerOutsideBound) {
@@ -2012,7 +2103,7 @@ function bindLeadPicker(cfg) {
       });
     });
   }
-  list.innerHTML = leadPickerItems(state.leads, cfg.getQuery(), cfg.getSelectedId());
+  list.innerHTML = leadPickerItems(visibleLeads(), cfg.getQuery(), cfg.getSelectedId());
   list.querySelectorAll(".lead-picker-item").forEach((el) => { el.onclick = () => pick(el.dataset.pickLead); });
 }
 function renderCalendar() {
@@ -2036,7 +2127,7 @@ function renderCalendar() {
   const monthLabel = first.toLocaleDateString("en-US", {month: "long"});
   const yearLabel = String(y);
   const selLabel = calDate ? calDate.toLocaleDateString("en-US", {weekday: "long", month: "long", day: "numeric"}) : "Pick a day";
-  const selLead = (state.leads || []).find((l) => l.id === calLeadId) || (state.leads || [])[0] || null;
+  const selLead = visibleLeads().find((l) => l.id === calLeadId) || visibleLeads()[0] || null;
   const leadInputValue = calLeadQuery || (selLead ? selLead.business : "");
   return `
   <div class="calbook">
@@ -2137,7 +2228,7 @@ function bindCalendar() {
     if (!calDate || !calTime) { showToast("Pick a day and a time first."); return; }
     const type = CAL_TYPES.find((t) => t.id === (calEvent || "30min")) || CAL_TYPES[1];
     const date = calDate.toLocaleDateString("en-US", {weekday: "long", month: "long", day: "numeric"});
-    const leadId = calLeadId || (state.leads[0] || {}).id;
+    const leadId = calLeadId || (visibleLeads()[0] || {}).id;
     await mutate("bookMeeting", {leadId, date, time: calTime, typeName: type.name});
     showToast("Meeting booked: " + date + " at " + calTime + " (" + type.name + "). Email is queued (Resend pending) — confirm on Cal.com if you want the live invite sent.");
   };
@@ -2218,7 +2309,10 @@ function ipadChrome(inner, label) {
   </div>`;
 }
 function renderCallLog() {
-  const leads = state.leads || [];
+  // Ownership (v35): a rep's conversation list is their own leads only
+  // — the server already filters state this way; this keeps the list
+  // right even when state was set directly (tests, stale sessions).
+  const leads = visibleLeads();
   const searchBar = `
     <div class="iphone-search">
       <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true"><circle cx="6.5" cy="6.5" r="5" stroke="#8e8e93" stroke-width="1.6"/><path d="M10.5 10.5L14 14" stroke="#8e8e93" stroke-width="1.6" stroke-linecap="round"/></svg>
@@ -2281,6 +2375,15 @@ function renderCallLog() {
       </div></div>`;
   } else if (hasSelection) {
     const lead = leadById(activeConv);
+    // Ownership (v35): a thread for a lead the rep cannot see never
+    // opens — not even from a stale selection.
+    if (lead && !canSeeLead(lead)) {
+      thread = `
+      <div class="ipad-empty">
+        <b>Select a conversation</b>
+        <span>Tap a conversation on the left to open it — or tap SFB SALES TEAM for the team chat.</span>
+      </div>`;
+    } else {
     const conv = convFor(activeConv) || {messages: []};
     const calls = callsFor(activeConv);
     // Deleted lead: the thread stays readable under the name stored on
@@ -2299,6 +2402,7 @@ function renderCallLog() {
         }).join("") || ""}
         ${!calls.length && !(conv.messages || []).length ? `<div class="notice iphone-empty">No calls or messages yet for this lead.</div>` : ""}
       </div></div>`;
+    }
   } else {
     // No conversation selected yet: iPad Messages shows an empty pane —
     // no thread, no input, nothing to send to. Tapping a row opens it.
@@ -2316,7 +2420,10 @@ function renderCallLog() {
   // The SFB SALES TEAM group chat is internal team coordination, not
   // client work — it stays sendable while off the clock.
   const threadClocked = isTeam || clockedIn();
-  const composer = hasSelection ? `
+  // Ownership (v35): no composer for a lead the rep cannot see — the
+  // server refuses the send too, but the input never appears at all.
+  const selLead = hasSelection && !isTeam ? leadById(activeConv) : null;
+  const composer = hasSelection && (!selLead || canSeeLead(selLead)) ? `
           <div class="chat-input iphone-input">
             <input class="input" id="chat-input" type="text" placeholder="iMessage"${!threadClocked ? ` disabled title="${CLOCK_HINT}"` : ""}>
             <button class="chat-send" id="chat-send" type="button" aria-label="Send"${!threadClocked ? ` disabled title="${CLOCK_HINT}"` : ""}>↑</button>
@@ -3161,7 +3268,7 @@ function realRetentionBarsHtml() {
 }
 function renderDashboard() {
   if (dbSampleOn()) return renderDashboardSample();
-  const leads = state.leads || [];
+  const leads = visibleLeads();
   const aAll = computeAnalytics(state, [], "all", undefined, null);
   _anChartData = []; // the revenue chart below sets it to the monthly points (if any)
   const deltas = dbWeekDeltas(state);
@@ -3512,9 +3619,11 @@ function emailTemplateByKey(key) {
 }
 function renderEmail() {
   const isOwner = roleFor(me) === "owner";
+  // Ownership (v35): a picked lead the rep cannot see counts as no lead.
   const lead = leadById(emailLeadId);
+  const emailLead = lead && canSeeLead(lead) ? lead : null;
   const cur = emailTemplateByKey(emailTplKey) || EMAIL_TEMPLATES[0];
-  const merged = lead ? mergeEmailTemplate(cur, lead, "") : {subject: cur.subject, body: cur.body};
+  const merged = emailLead ? mergeEmailTemplate(cur, emailLead, "") : {subject: cur.subject, body: cur.body};
   const log = (state.emailLog || []).slice().reverse();
   const banner = emailConnected === false
     ? `<div class="card email-banner"><b>Email is not connected yet.</b><br><span>The Resend key still needs to be connected — the Chrome extension block on agent.meta.ai is stopping the key from being submitted. Sends are disabled until then, and nothing here is ever recorded as sent.</span></div>`
@@ -3532,7 +3641,7 @@ function renderEmail() {
         <div class="lead-picker-list hidden" id="email-lead-list" role="listbox"></div>
       </div>
     </div>
-    <div class="field"><label>To (email)</label><input class="input" id="email-to" type="email" placeholder="owner@business.com" value="${esc(lead && lead.email ? lead.email : "")}"></div>
+    <div class="field"><label>To (email)</label><input class="input" id="email-to" type="email" placeholder="owner@business.com" value="${esc(emailLead && emailLead.email ? emailLead.email : "")}"></div>
     <div class="field"><label>Template</label><select class="input" id="email-template">${tplOptions}</select></div>
     <div class="field"><label>Subject</label><input class="input" id="email-subject" type="text" value="${esc(merged.subject)}"></div>
     <div class="field"><label>Body</label><textarea class="input" id="email-body" rows="10">${esc(merged.body)}</textarea></div>
@@ -3554,7 +3663,8 @@ function fillEmailFromTemplate() {
   const tpl = emailTemplateByKey(emailTplKey);
   if (!tpl) return;
   const lead = leadById(emailLeadId);
-  const merged = lead ? mergeEmailTemplate(tpl, lead, "") : {subject: tpl.subject, body: tpl.body};
+  const emailLead = lead && canSeeLead(lead) ? lead : null;
+  const merged = emailLead ? mergeEmailTemplate(tpl, emailLead, "") : {subject: tpl.subject, body: tpl.body};
   const s = $("#email-subject"), b = $("#email-body");
   if (s) s.value = merged.subject;
   if (b) b.value = merged.body;
@@ -3573,7 +3683,8 @@ function bindEmail() {
     // refuses sendEmail with 403 too.
     if (!clockedIn()) { showToast(CLOCK_HINT); return; }
     const lead = leadById(emailLeadId);
-    if (!lead) { showToast("Pick a lead first."); return; }
+    // Ownership (v35): never email a lead the rep cannot see.
+    if (!lead || !canSeeLead(lead)) { showToast("Pick a lead first."); return; }
     const to = $("#email-to").value.trim();
     const subject = $("#email-subject").value;
     const body = $("#email-body").value;
